@@ -255,7 +255,15 @@ impl Config {
             // which meant push-to-talk users with `[whisper] streaming =
             // true` never got auto-promoted to toggle mode and could hit
             // the exact stuck-recording bug this gate exists to prevent.
-            TranscriptionEngine::Whisper => self.whisper.streaming,
+            TranscriptionEngine::Whisper => {
+                self.whisper.streaming
+                    || (self.whisper.effective_mode() == super::WhisperMode::Remote
+                        && self
+                            .whisper
+                            .remote_live_endpoint
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()))
+            }
             TranscriptionEngine::Parakeet => {
                 self.parakeet.as_ref().map(|p| p.streaming).unwrap_or(false)
             }
@@ -1254,6 +1262,15 @@ mod tests {
             ..Config::default()
         };
         assert!(!orphaned.streaming_enabled());
+
+        // Whisper remote mode with remote_live_endpoint enables live WS streaming.
+        let mut whisper_live = Config::default();
+        whisper_live.whisper.mode = Some(crate::config::WhisperMode::Remote);
+        whisper_live.whisper.remote_endpoint = Some("https://dictation.cdslash.com".into());
+        whisper_live.whisper.remote_live_endpoint =
+            Some("wss://dictation.cdslash.com/v1/audio/live".into());
+        assert!(whisper_live.streaming_enabled());
+        assert!(whisper_live.streaming_active());
     }
 
     #[test]

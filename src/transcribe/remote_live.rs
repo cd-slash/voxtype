@@ -40,6 +40,12 @@ const POST_FINAL_SETTLE: Duration = Duration::from_millis(250);
 /// near the start of a long sentence), we append only the newly added trailing
 /// words rather than backspacing across the whole sentence.
 const MAX_BACKSPACE_CHARS: usize = 24;
+/// Coalesce PipeWire/ALSA micro-chunks (often 2-3 ms) into ~100 ms PCM16 frames
+/// (1,600 samples * 2 bytes = 3,200 bytes @ 16 kHz mono) so we send ~10 clean
+/// binary frames/sec instead of flooding the WebSocket with 400+ frames/sec.
+const PCM_FRAME_BYTES: usize = 3_200;
+/// Cap on pre-`ready` buffered PCM16 audio (5 seconds @ 16 kHz mono s16le).
+const MAX_PRE_READY_BYTES: usize = 160_000;
 
 /// Immutable parameters captured when starting one live WebSocket session.
 #[derive(Debug, Clone)]
@@ -586,6 +592,8 @@ async fn run_live_session(
     }
 
     let mut reconciler = LiveReconciler::default();
+    let mut pcm_buf: Vec<u8> = Vec::with_capacity(PCM_FRAME_BYTES * 2);
+    let mut is_ready = false;
     let mut samples_closed = false;
     let mut sent_commit = false;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -622,15 +630,35 @@ async fn run_live_session(
                 match chunk {
                     Some(c) if !c.is_empty() => {
                         let bytes = f32_to_s16le_bytes(&c);
-                        if let Err(e) = write.send(Message::Binary(bytes)).await {
-                            send_fatal(&events_tx, format!("Remote live: send audio failed: {e}")).await;
-                            return Ok(());
+                        pcm_buf.extend_from_slice(&bytes);
+                        if is_ready {
+                            while pcm_buf.len() >= PCM_FRAME_BYTES {
+                                let frame: Vec<u8> = pcm_buf.drain(..PCM_FRAME_BYTES).collect();
+                                if let Err(e) = write.send(Message::Binary(frame)).await {
+                                    send_fatal(&events_tx, format!("Remote live: send audio failed: {e}")).await;
+                                    return Ok(());
+                                }
+                            }
+                        } else if pcm_buf.len() > MAX_PRE_READY_BYTES {
+                            let excess = pcm_buf.len() - MAX_PRE_READY_BYTES;
+                            // Keep 2-byte PCM16 sample alignment
+                            let drop_bytes = excess + (excess % 2);
+                            pcm_buf.drain(..drop_bytes.min(pcm_buf.len()));
                         }
                     }
                     Some(_) => {}
                     None => {
                         samples_closed = true;
-                        if !sent_commit {
+                        if is_ready && !sent_commit {
+                            // Flush any remaining buffered PCM16 bytes before commit.
+                            while !pcm_buf.is_empty() {
+                                let take = pcm_buf.len().min(PCM_FRAME_BYTES);
+                                let frame: Vec<u8> = pcm_buf.drain(..take).collect();
+                                if let Err(e) = write.send(Message::Binary(frame)).await {
+                                    tracing::warn!("Remote live: tail audio send failed: {}", e);
+                                    break;
+                                }
+                            }
                             sent_commit = true;
                             if let Err(e) = write.send(Message::Text(r#"{"type":"commit"}"#.into())).await {
                                 tracing::warn!("Remote live: commit send failed: {}", e);
@@ -640,6 +668,9 @@ async fn run_live_session(
                                 "Remote live: sent commit; draining (timeout {}s)",
                                 DRAIN_TIMEOUT.as_secs()
                             );
+                        } else if !is_ready {
+                            // Arm drain deadline even if `ready` hasn't arrived yet so we never hang.
+                            drain_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
                         }
                     }
                 }
@@ -678,11 +709,35 @@ async fn run_live_session(
                         };
                         match parsed {
                             ServerEvent::Ready { model, mode } => {
+                                is_ready = true;
                                 tracing::info!(
-                                    "Remote live ready: model={:?} mode={:?}",
+                                    "Remote live ready: model={:?} mode={:?} (buffered_bytes={})",
                                     model,
-                                    mode
+                                    mode,
+                                    pcm_buf.len()
                                 );
+                                // Flush buffered pre-ready audio in PCM_FRAME_BYTES frames.
+                                while pcm_buf.len() >= PCM_FRAME_BYTES {
+                                    let frame: Vec<u8> = pcm_buf.drain(..PCM_FRAME_BYTES).collect();
+                                    if let Err(e) = write.send(Message::Binary(frame)).await {
+                                        send_fatal(&events_tx, format!("Remote live: send audio failed: {e}")).await;
+                                        return Ok(());
+                                    }
+                                }
+                                // If capture already closed before `ready`, flush tail + commit now.
+                                if samples_closed && !sent_commit {
+                                    if !pcm_buf.is_empty() {
+                                        let frame = std::mem::take(&mut pcm_buf);
+                                        if let Err(e) = write.send(Message::Binary(frame)).await {
+                                            tracing::warn!("Remote live: tail audio send failed: {}", e);
+                                        }
+                                    }
+                                    sent_commit = true;
+                                    if let Err(e) = write.send(Message::Text(r#"{"type":"commit"}"#.into())).await {
+                                        tracing::warn!("Remote live: commit send failed: {}", e);
+                                    }
+                                    drain_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
+                                }
                             }
                             ServerEvent::Interim { text } => {
                                 for ev in reconciler.on_interim(&text, type_partials) {
@@ -878,9 +933,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Expect binary PCM audio frame
+            // Expect one coalesced 100ms PCM frame (PCM_FRAME_BYTES = 3200)
             let audio_msg = read.next().await.unwrap().unwrap();
-            assert!(matches!(audio_msg, Message::Binary(ref b) if b.len() == 640));
+            assert!(matches!(audio_msg, Message::Binary(ref b) if b.len() == PCM_FRAME_BYTES));
 
             write
                 .send(Message::Text(r#"{"type":"interim","text":"Hello"}"#.into()))
@@ -891,7 +946,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Expect commit on samples_rx close
+            // Expect remaining tail PCM frame flushed before commit on samples_rx close
+            let tail_msg = read.next().await.unwrap().unwrap();
+            assert!(matches!(tail_msg, Message::Binary(ref b) if b.len() == 320));
+
             let commit_msg = read.next().await.unwrap().unwrap();
             assert!(commit_msg.to_text().unwrap().contains("\"commit\""));
             write
@@ -902,7 +960,7 @@ mod tests {
                 .unwrap();
         });
 
-        let (samples_tx, samples_rx) = mpsc::channel(8);
+        let (samples_tx, samples_rx) = mpsc::channel(32);
         let params = RemoteLiveParams {
             endpoint: format!("ws://{addr}/v1/audio/live"),
             model: Some("gemini-transcribe-live-1".into()),
@@ -915,7 +973,10 @@ mod tests {
         };
 
         let mut handle = start_remote_live_stream(params, samples_rx).unwrap();
-        samples_tx.send(vec![0.0f32; 320]).await.unwrap();
+        // Send 11 small chunks (10 * 160 = 1600 samples = 3200 bytes -> 1 frame, plus 160-sample tail)
+        for _ in 0..11 {
+            samples_tx.send(vec![0.0f32; 160]).await.unwrap();
+        }
 
         let first = handle.events.recv().await.unwrap();
         assert!(matches!(first, StreamingEvent::Partial { ref text, .. } if text == "Hello"));

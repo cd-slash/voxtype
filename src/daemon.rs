@@ -2364,9 +2364,31 @@ impl Daemon {
             }
         }
         // Clone out of the field so the borrow doesn't overlap the
-        // `&mut self` capture start below.
-        let Some(transcriber) = self.transcriber_preloaded.clone() else {
-            return false;
+        // `&mut self` capture start below. For remote Whisper live streaming,
+        // constructing the HTTP/WS client is instant (no local model weights),
+        // so lazily populate `transcriber_preloaded` if it was cleared (e.g.
+        // after a tray language change or transient startup failure).
+        let transcriber = match self.transcriber_preloaded.clone() {
+            Some(t) => t,
+            None if self.config.engine == crate::config::TranscriptionEngine::Whisper
+                && self.config.streaming_enabled() =>
+            {
+                match crate::transcribe::create_transcriber(&self.config) {
+                    Ok(t) => {
+                        let t: Arc<dyn Transcriber> = Arc::from(t);
+                        self.transcriber_preloaded = Some(t.clone());
+                        t
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to create remote live streaming transcriber: {}",
+                            e
+                        );
+                        return false;
+                    }
+                }
+            }
+            None => return false,
         };
         if transcriber.as_streaming().is_none() {
             return false;
@@ -6443,13 +6465,14 @@ impl Daemon {
     ) -> std::result::Result<(), crate::error::TranscribeError> {
         match self.config.engine {
             crate::config::TranscriptionEngine::Whisper => {
-                if self.config.whisper.streaming {
+                if self.config.whisper.streaming || self.config.streaming_enabled() {
                     // Streaming needs the transcriber in `transcriber_preloaded`
                     // so try_start_streaming can find it. The factory returns
-                    // the sliding-window wrapper when [whisper] streaming = true.
+                    // either the local sliding-window wrapper (`[whisper] streaming = true`)
+                    // or the remote live WebSocket transcriber (`remote_live_endpoint`).
                     if self.config.whisper.on_demand_loading {
                         tracing::warn!(
-                            "[whisper] streaming requires on_demand_loading = false; \
+                            "Whisper streaming requires on_demand_loading = false; \
                              streaming will be unavailable"
                         );
                     }
