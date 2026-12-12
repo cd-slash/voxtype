@@ -194,7 +194,21 @@ pub fn engine_model_check(config: &Config, models_dir: &Path, soniox_env_key: bo
         && config.whisper.effective_mode() == WhisperMode::Remote
     {
         return match config.whisper.remote_endpoint {
-            Some(ref endpoint) => Check::ok(ID, format!("Whisper remote mode: {endpoint}")),
+            Some(ref endpoint) => {
+                if let Some(ref live) = config
+                    .whisper
+                    .remote_live_endpoint
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Check::ok(
+                        ID,
+                        format!("Whisper remote live streaming: {live} (batch fallback: {endpoint})"),
+                    )
+                } else {
+                    Check::ok(ID, format!("Whisper remote mode: {endpoint}"))
+                }
+            }
             None => Check::error(
                 ID,
                 "Whisper remote mode selected but no endpoint is configured",

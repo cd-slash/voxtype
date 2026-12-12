@@ -21,6 +21,7 @@ pub use metadata::RuntimeMetadata;
 #[cfg(feature = "parakeet")]
 pub mod parakeet_streaming;
 pub mod remote;
+pub mod remote_live;
 pub mod sliding_window;
 pub mod soniox;
 pub mod streaming;

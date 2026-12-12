@@ -233,6 +233,29 @@ pub struct WhisperConfig {
     #[serde(default)]
     pub remote_send_auto_language: bool,
 
+    /// Optional WebSocket endpoint for real-time live streaming transcription
+    /// (e.g. "wss://dictation.cdslash.com/v1/audio/live"). When set with
+    /// `mode = "remote"`, voxtype streams 16 kHz PCM16 audio over a single
+    /// WebSocket per dictation while keeping `remote_endpoint` for batch
+    /// recovery and `voxtype transcribe <file>`.
+    #[serde(default)]
+    pub remote_live_endpoint: Option<String>,
+
+    /// Model name to request from `remote_live_endpoint`
+    /// (e.g. "gemini-transcribe-live-1").
+    #[serde(default)]
+    pub remote_live_model: Option<String>,
+
+    /// Live transcription mode sent to `remote_live_endpoint` ("SMART" or
+    /// "VERBATIM"; defaults to "SMART").
+    #[serde(default)]
+    pub remote_live_mode: Option<String>,
+
+    /// Type stable incremental deltas from live `interim` frames as you speak
+    /// (default: true). When false, types only finalized segments.
+    #[serde(default = "default_remote_live_type_partials")]
+    pub remote_live_type_partials: bool,
+
     // --- CLI backend settings ---
     /// Path to whisper-cli binary (optional, searches PATH if not set)
     /// Used when mode = "cli"
@@ -305,9 +328,17 @@ impl Default for WhisperConfig {
             remote_api_key: None,
             remote_timeout_secs: None,
             remote_send_auto_language: false,
+            remote_live_endpoint: None,
+            remote_live_model: None,
+            remote_live_mode: None,
+            remote_live_type_partials: default_remote_live_type_partials(),
             whisper_cli_path: None,
         }
     }
+}
+
+fn default_remote_live_type_partials() -> bool {
+    true
 }
 
 /// Five seconds covers the driver-bind race reported in #611 (about one

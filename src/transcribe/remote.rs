@@ -13,15 +13,19 @@
 //! rejects the format, or ignores it and sends no `segments`, gets plain
 //! `json` from then on and one segment per chunk, as before.
 
+use super::remote_live::{build_live_ws_url, start_remote_live_stream, RemoteLiveParams};
+use super::streaming::{StreamHandle, StreamingTranscriber};
 use super::{TimedSegment, Transcriber};
 use crate::config::{LanguageConfig, WhisperConfig};
 use crate::error::TranscribeError;
 use std::io::Cursor;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use ureq::serde_json;
 
-/// Remote transcriber using OpenAI-compatible Whisper API
+/// Remote transcriber using OpenAI-compatible Whisper API (and optional live
+/// WebSocket streaming via `remote_live_endpoint`).
 #[derive(Debug)]
 pub struct RemoteTranscriber {
     /// Base endpoint URL (e.g., "http://192.168.1.100:8080")
@@ -42,6 +46,14 @@ pub struct RemoteTranscriber {
     send_auto_language: bool,
     /// Request timeout
     timeout: Duration,
+    /// Optional live WebSocket streaming endpoint (speech-gateway `/v1/audio/live`).
+    live_endpoint: Option<String>,
+    /// Optional model name for `live_endpoint`.
+    live_model: Option<String>,
+    /// Mode for `live_endpoint` ("SMART" or "VERBATIM").
+    live_mode: String,
+    /// Whether to type stable incremental deltas from `interim` frames.
+    live_type_partials: bool,
     /// Whether the server returns segments for `verbose_json`: unknown
     /// until the first timed request, then kept for the transcriber's life.
     verbose_json: Mutex<Option<bool>>,
@@ -109,6 +121,35 @@ impl RemoteTranscriber {
             );
         }
 
+        let live_endpoint = config
+            .remote_live_endpoint
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let live_model = config
+            .remote_live_model
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let live_mode = config
+            .remote_live_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| s == "SMART" || s == "VERBATIM")
+            .unwrap_or_else(|| "SMART".to_string());
+
+        if let Some(ref live_ep) = live_endpoint {
+            // Validate live URL eagerly at startup so bad config fails fast.
+            build_live_ws_url(live_ep, live_model.as_deref(), &live_mode, &config.language)?;
+            tracing::info!(
+                "Configured remote live streaming: live_endpoint={}, live_model={:?}, live_mode={}, type_partials={}",
+                live_ep,
+                live_model,
+                live_mode,
+                config.remote_live_type_partials
+            );
+        }
+
         tracing::info!(
             "Configured remote transcriber: endpoint={}, model={}, timeout={}s",
             endpoint,
@@ -132,6 +173,10 @@ impl RemoteTranscriber {
             active_vocabulary: Mutex::new(Vec::new()),
             send_auto_language: config.remote_send_auto_language,
             timeout,
+            live_endpoint,
+            live_model,
+            live_mode,
+            live_type_partials: config.remote_live_type_partials,
             verbose_json: Mutex::new(None),
         })
     }
@@ -386,6 +431,12 @@ fn verbose_segments(json: &serde_json::Value, duration_secs: f32) -> Option<Vec<
 }
 
 impl Transcriber for RemoteTranscriber {
+    fn as_streaming(&self) -> Option<&dyn StreamingTranscriber> {
+        self.live_endpoint
+            .as_ref()
+            .map(|_| self as &dyn StreamingTranscriber)
+    }
+
     fn set_vocabulary(&self, terms: &[String]) {
         if let Ok(mut active) = self.active_vocabulary.lock() {
             active.clear();
@@ -456,6 +507,37 @@ impl Transcriber for RemoteTranscriber {
                 Ok(one_segment(text, duration_secs))
             }
         }
+    }
+}
+
+impl StreamingTranscriber for RemoteTranscriber {
+    fn start_stream(
+        &self,
+        samples_rx: mpsc::Receiver<Vec<f32>>,
+    ) -> Result<StreamHandle, TranscribeError> {
+        let endpoint = self.live_endpoint.clone().ok_or_else(|| {
+            TranscribeError::ConfigError(
+                "remote_live_endpoint is not configured for streaming".into(),
+            )
+        })?;
+        let vocabulary = self
+            .active_vocabulary
+            .lock()
+            .map(|terms| terms.clone())
+            .unwrap_or_default();
+        start_remote_live_stream(
+            RemoteLiveParams {
+                endpoint,
+                model: self.live_model.clone(),
+                mode: self.live_mode.clone(),
+                language: self.language.clone(),
+                api_key: self.api_key.clone(),
+                vocabulary,
+                type_partials: self.live_type_partials,
+                connect_timeout: self.timeout,
+            },
+            samples_rx,
+        )
     }
 }
 

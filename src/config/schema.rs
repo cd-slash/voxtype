@@ -2236,6 +2236,46 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     )
     .for_engine("whisper"),
     spec(
+        "whisper.remote_live_endpoint",
+        "whisper",
+        "remote_live_endpoint",
+        KeyType::String,
+        "Engine",
+        "Remote live WebSocket endpoint",
+        "WebSocket URL for real-time live streaming transcription when mode = remote.",
+    )
+    .for_engine("whisper"),
+    spec(
+        "whisper.remote_live_model",
+        "whisper",
+        "remote_live_model",
+        KeyType::String,
+        "Engine",
+        "Remote live model",
+        "Model name sent to remote_live_endpoint (e.g. gemini-transcribe-live-1).",
+    )
+    .for_engine("whisper"),
+    spec(
+        "whisper.remote_live_mode",
+        "whisper",
+        "remote_live_mode",
+        KeyType::String,
+        "Engine",
+        "Remote live mode",
+        "Live transcription mode for remote_live_endpoint (SMART or VERBATIM).",
+    )
+    .for_engine("whisper"),
+    spec(
+        "whisper.remote_live_type_partials",
+        "whisper",
+        "remote_live_type_partials",
+        KeyType::Bool,
+        "Advanced",
+        "Remote live type partials",
+        "Type stable incremental deltas from live interim frames as you speak.",
+    )
+    .for_engine("whisper"),
+    spec(
         "whisper.whisper_cli_path",
         "whisper",
         "whisper_cli_path",
@@ -3642,6 +3682,10 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "whisper.streaming" => json!(cfg.whisper.streaming),
         "whisper.remote_timeout_secs" => json!(cfg.whisper.remote_timeout_secs),
         "whisper.remote_send_auto_language" => json!(cfg.whisper.remote_send_auto_language),
+        "whisper.remote_live_endpoint" => opt_str(cfg.whisper.remote_live_endpoint.as_ref()),
+        "whisper.remote_live_model" => opt_str(cfg.whisper.remote_live_model.as_ref()),
+        "whisper.remote_live_mode" => opt_str(cfg.whisper.remote_live_mode.as_ref()),
+        "whisper.remote_live_type_partials" => json!(cfg.whisper.remote_live_type_partials),
         "whisper.whisper_cli_path" => opt_str(cfg.whisper.whisper_cli_path.as_ref()),
         "whisper.max_loaded_models" => json!(cfg.whisper.max_loaded_models),
         "whisper.cold_model_timeout_secs" => json!(cfg.whisper.cold_model_timeout_secs),

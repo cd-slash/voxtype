@@ -924,6 +924,14 @@ impl Config {
     /// silently do nothing.
     pub fn streaming_enabled(&self) -> bool {
         match self.engine {
+            TranscriptionEngine::Whisper => {
+                self.whisper.effective_mode() == super::WhisperMode::Remote
+                    && self
+                        .whisper
+                        .remote_live_endpoint
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            }
             TranscriptionEngine::Parakeet => self.parakeet.as_ref().is_some_and(|p| p.streaming),
             TranscriptionEngine::Soniox => self
                 .soniox
@@ -936,7 +944,34 @@ impl Config {
     /// Get the model name/path for the active engine (for logging)
     pub fn model_name(&self) -> &str {
         match self.engine {
-            TranscriptionEngine::Whisper => &self.whisper.model,
+            TranscriptionEngine::Whisper => {
+                if self.whisper.effective_mode() == super::WhisperMode::Remote {
+                    if self
+                        .whisper
+                        .remote_live_endpoint
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        if let Some(m) = self
+                            .whisper
+                            .remote_live_model
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            return m;
+                        }
+                    }
+                    if let Some(m) = self
+                        .whisper
+                        .remote_model
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        return m;
+                    }
+                }
+                &self.whisper.model
+            }
             TranscriptionEngine::Parakeet => self
                 .parakeet
                 .as_ref()
