@@ -5,7 +5,7 @@ use crate::config::CohereConfig;
 use crate::error::TranscribeError;
 use crate::gguf::{self, GgufEngine, GgufLoad, GgufSession};
 use crate::Transcriber;
-use transcribe_cpp::RunOptions;
+use transcribe_cpp::{Feature, RunOptions, TimestampKind, TranscriptStyle};
 
 const ENGINE: GgufEngine = GgufEngine {
     name: "Cohere",
@@ -16,6 +16,7 @@ pub struct CohereGgufTranscriber {
     session: GgufSession,
     language: String,
     chunking: CohereChunking,
+    supports_clean: bool,
 }
 
 impl CohereGgufTranscriber {
@@ -29,10 +30,12 @@ impl CohereGgufTranscriber {
                 threads: config.threads,
             },
         )?;
+        let supports_clean = session.lock()?.model().supports(Feature::TranscriptStyle);
         Ok(Self {
             session,
             language: config.language.clone(),
             chunking,
+            supports_clean,
         })
     }
 }
@@ -45,6 +48,12 @@ impl Transcriber for CohereGgufTranscriber {
         let mut session = self.session.lock()?;
         let options = RunOptions {
             language: Some(self.language.clone()),
+            timestamps: TimestampKind::None,
+            transcript_style: if self.supports_clean {
+                TranscriptStyle::Clean
+            } else {
+                TranscriptStyle::Default
+            },
             ..Default::default()
         };
         self.chunking.transcribe(samples, |chunk| {

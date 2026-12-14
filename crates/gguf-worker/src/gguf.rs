@@ -81,6 +81,11 @@ impl GgufSession {
                     engine.name, device.name, device.kind, device.description
                 )));
             }
+        } else if backend == Backend::Cuda && device.kind != "cuda" {
+            return Err(TranscribeError::InitFailed(format!(
+                "{} requested CUDA but transcribe.cpp selected {} [{}] ({})",
+                engine.name, device.name, device.kind, device.description
+            )));
         }
         tracing::info!(
             "{} GGUF loaded on {} [{}] ({})",
