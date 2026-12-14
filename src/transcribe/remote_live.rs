@@ -30,11 +30,23 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 const SEGMENT_ID: SegmentId = 0;
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Drain window after `samples_rx` closes when the last turn was already
+/// finalized (nothing in-flight). Keeps stop-to-idle snappy (~150 ms) while
+/// still catching an immediately trailing interim frame.
+const DRAIN_TIMEOUT_CLEAN: Duration = Duration::from_millis(150);
+/// Drain window after `samples_rx` closes when unfinalized interim text is in
+/// flight waiting for a `final` frame from Gemini Live.
+const DRAIN_TIMEOUT_PENDING: Duration = Duration::from_millis(700);
+/// Drain window after `samples_rx` closes when no transcript has arrived yet
+/// (e.g., very short utterance or silence).
+const DRAIN_TIMEOUT_EMPTY: Duration = Duration::from_millis(800);
 /// Gemini Live `inputAudioTranscription` often emits `final` without a trailing
 /// `turn_complete`. After receiving a `final` post-commit, settle briefly for
-/// any follow-up frame instead of blocking the full `DRAIN_TIMEOUT`.
-const POST_FINAL_SETTLE: Duration = Duration::from_millis(250);
+/// any follow-up frame instead of blocking the full drain timeout.
+const POST_FINAL_SETTLE: Duration = Duration::from_millis(80);
+/// Upper bound on sending shutdown frames so a stalled socket never delays
+/// `StreamingEvent::Ended`.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
 /// Maximum backward revision (in Unicode scalar values) repaired via backspace
 /// on `final`. Beyond this threshold (e.g., SMART mode polishing punctuation
 /// near the start of a long sentence), we append only the newly added trailing
@@ -361,6 +373,10 @@ impl LiveReconciler {
         self.has_output
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        self.prev_interim.is_some() || !self.typed_partial.is_empty()
+    }
+
     /// Strip `committed_prefix` if the server sends cumulative multi-turn text.
     fn strip_committed<'a>(&self, raw: &'a str) -> &'a str {
         let trimmed = raw.trim();
@@ -549,6 +565,16 @@ pub(crate) fn start_remote_live_stream(
     })
 }
 
+fn drain_timeout_for(reconciler: &LiveReconciler) -> Duration {
+    if reconciler.has_pending() {
+        DRAIN_TIMEOUT_PENDING
+    } else if reconciler.has_output() {
+        DRAIN_TIMEOUT_CLEAN
+    } else {
+        DRAIN_TIMEOUT_EMPTY
+    }
+}
+
 async fn send_fatal(events_tx: &mpsc::Sender<StreamingEvent>, msg: String) {
     let _ = events_tx
         .send(StreamingEvent::Error(TranscribeError::RemoteError(msg)))
@@ -663,14 +689,18 @@ async fn run_live_session(
                             if let Err(e) = write.send(Message::Text(r#"{"type":"commit"}"#.into())).await {
                                 tracing::warn!("Remote live: commit send failed: {}", e);
                             }
-                            drain_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
+                            let timeout = drain_timeout_for(&reconciler);
+                            drain_deadline = Some(tokio::time::Instant::now() + timeout);
                             tracing::debug!(
-                                "Remote live: sent commit; draining (timeout {}s)",
-                                DRAIN_TIMEOUT.as_secs()
+                                "Remote live: sent commit; draining (timeout {}ms, pending={}, has_output={})",
+                                timeout.as_millis(),
+                                reconciler.has_pending(),
+                                reconciler.has_output(),
                             );
                         } else if !is_ready {
                             // Arm drain deadline even if `ready` hasn't arrived yet so we never hang.
-                            drain_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
+                            let timeout = drain_timeout_for(&reconciler);
+                            drain_deadline = Some(tokio::time::Instant::now() + timeout);
                         }
                     }
                 }
@@ -736,7 +766,10 @@ async fn run_live_session(
                                     if let Err(e) = write.send(Message::Text(r#"{"type":"commit"}"#.into())).await {
                                         tracing::warn!("Remote live: commit send failed: {}", e);
                                     }
-                                    drain_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
+                                    drain_deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + drain_timeout_for(&reconciler),
+                                    );
                                 }
                             }
                             ServerEvent::Interim { text } => {
@@ -745,6 +778,11 @@ async fn run_live_session(
                                         let _ = write.send(Message::Close(None)).await;
                                         return Ok(());
                                     }
+                                }
+                                if samples_closed && reconciler.has_pending() {
+                                    drain_deadline = Some(
+                                        tokio::time::Instant::now() + DRAIN_TIMEOUT_PENDING,
+                                    );
                                 }
                             }
                             ServerEvent::Final { text } => {
@@ -794,8 +832,12 @@ async fn run_live_session(
         }
     }
 
-    let _ = write.send(Message::Text(r#"{"type":"close"}"#.into())).await;
-    let _ = write.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(
+        CLOSE_FLUSH_TIMEOUT,
+        write.send(Message::Text(r#"{"type":"close"}"#.into())),
+    )
+    .await;
+    let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, write.send(Message::Close(None))).await;
     let _ = events_tx.send(StreamingEvent::Ended).await;
     Ok(())
 }
@@ -988,6 +1030,76 @@ mod tests {
 
         let ended = handle.events.recv().await.unwrap();
         assert!(matches!(ended, StreamingEvent::Ended));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_ws_closes_fast_when_already_finalized() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            // Consume config frame and send ready
+            let _ = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::Text(
+                    r#"{"type":"ready","model":"gemini-transcribe-live-1","mode":"SMART"}"#.into(),
+                ))
+                .await
+                .unwrap();
+
+            // Consume one audio frame and immediately send Final (simulating a
+            // user who paused before toggling dictation off).
+            let _ = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::Text(
+                    r#"{"type":"final","text":"All done."}"#.into(),
+                ))
+                .await
+                .unwrap();
+
+            // After commit arrives, send nothing (no turn_complete) and wait
+            // for the client's clean close frame.
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (samples_tx, samples_rx) = mpsc::channel(16);
+        let params = RemoteLiveParams {
+            endpoint: format!("ws://{addr}/v1/audio/live"),
+            model: Some("gemini-transcribe-live-1".into()),
+            mode: "SMART".into(),
+            language: LanguageConfig::Single("en".into()),
+            api_key: None,
+            vocabulary: vec![],
+            type_partials: true,
+            connect_timeout: Duration::from_secs(5),
+        };
+
+        let mut handle = start_remote_live_stream(params, samples_rx).unwrap();
+        samples_tx.send(vec![0.0f32; 1600]).await.unwrap();
+
+        let final_ev = handle.events.recv().await.unwrap();
+        assert!(matches!(final_ev, StreamingEvent::Final { ref text, .. } if text == "All done."));
+
+        let stop_at = std::time::Instant::now();
+        drop(samples_tx);
+
+        let ended = handle.events.recv().await.unwrap();
+        assert!(matches!(ended, StreamingEvent::Ended));
+        let elapsed = stop_at.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected fast close (<500ms) when already finalized, took {elapsed:?}"
+        );
 
         server.await.unwrap();
     }
