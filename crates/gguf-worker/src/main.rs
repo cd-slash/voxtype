@@ -32,6 +32,7 @@ mod error;
 mod generic;
 mod gguf;
 mod parakeet;
+mod vocab;
 
 // Shared with voxtype's ONNX engines: one source file, compiled into both. Each
 // imports only `crate::config::CohereConfig` and `crate::error::TranscribeError`,
@@ -161,6 +162,7 @@ fn main() {
 
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
+    let mut vocab = vocab::VocabStore::from_env();
 
     loop {
         let mut len_buf = [0u8; 4];
@@ -188,7 +190,10 @@ fn main() {
             .collect();
 
         let response = match transcriber.transcribe_words(&samples) {
-            Ok(reply) => reply.to_json(),
+            Ok(mut reply) => {
+                reply.text = vocab.apply(&reply.text);
+                reply.to_json()
+            }
             Err(e) => {
                 eprintln!("[gguf-worker] transcription failed: {e}");
                 failure(&e)
